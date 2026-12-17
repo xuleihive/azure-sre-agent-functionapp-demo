@@ -1,0 +1,336 @@
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .domain.application_access import MAX_TOKENS_PER_MINUTE
+from .domain.budget_counting import (
+    ApprovedModelCountContract,
+    BudgetOperation,
+    ModelRequestPolicyBinding,
+    ProtocolRequestPolicy,
+)
+from .domain.budget_delegation import BudgetDelegationTarget, BudgetDelegationTrust
+from .domain.gateway_targets import SELF_HOSTED_GATEWAY_IMAGE, SELF_HOSTED_GATEWAY_IMAGE_PATTERN
+from .domain.image_profiles import ImageGenerationLimits
+
+
+class ApimUsageObserverConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: HttpUrl
+    key_named_value: str = Field(
+        min_length=1, max_length=127, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    )
+
+    @model_validator(mode="after")
+    def require_secure_endpoint(self) -> ApimUsageObserverConfig:
+        if (
+            self.url.scheme != "https" or self.url.username is not None
+            or self.url.password is not None or self.url.query is not None
+            or self.url.fragment is not None or self.url.path not in {None, "", "/"}
+        ):
+            raise ValueError(
+                "APIM usage observer must be an HTTPS origin "
+                "without credentials, query, or fragment"
+            )
+        return self
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str | None = None
+    data_backend: Literal["postgresql", "demo"] = "postgresql"
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+    )
+    model_coefficients_json: str = (
+        '{"aoai/gpt-4.1-mini":0.35,"default":1.0}'
+    )
+    credential_encryption_key: SecretStr | None = None
+    credential_key_file: Path = Path(".token-observability/credential.key")
+    log_analytics_workspace_id: str | None = None
+    reconciliation_enabled: bool = True
+    reconciliation_lookback_hours: int = Field(default=24, ge=1, le=168)
+    reconciliation_safety_lag_minutes: int = Field(default=6, ge=1, le=120)
+    cache_read_backfill_hours: int = Field(default=24 * 30, ge=24, le=24 * 90)
+    cache_read_overlap_hours: int = Field(default=24, ge=1, le=168)
+    # Budget ledger projected into Table Storage so the APIM admission check never
+    # depends on this application. See 0_ref/token-budget-enforcement-design.md.
+    ledger_sync_enabled: bool = False
+    budget_execution_enabled: bool = False
+    budget_execution_target_ids: list[UUID] = Field(default_factory=list)
+    budget_request_policies: dict[UUID, dict[BudgetOperation, ProtocolRequestPolicy]] = Field(
+        default_factory=dict,
+    )
+    budget_model_request_policies: dict[UUID, dict[UUID, ModelRequestPolicyBinding]] = Field(
+        default_factory=dict,
+    )
+    budget_approved_model_contracts: dict[UUID, dict[UUID, ApprovedModelCountContract]] = Field(
+        default_factory=dict,
+    )
+    budget_delegation_targets: dict[UUID, BudgetDelegationTarget] = Field(default_factory=dict)
+    budget_delegation_trust: dict[UUID, BudgetDelegationTrust] = Field(default_factory=dict)
+    budget_settlement_enabled: bool = False
+    budget_reservation_resolution_enabled: bool = False
+    ledger_table_endpoint: str | None = None
+    ledger_table_name: str = "FinOpsLedger"
+    ledger_reservation_recovery_lag_minutes: int = Field(default=10, ge=6, le=120)
+    ledger_reservation_finalization_lag_hours: int = Field(default=24, ge=1, le=168)
+    management_api_key: SecretStr | None = None
+    production: bool = False
+    image_generation_defaults: ImageGenerationLimits = Field(
+        default_factory=lambda: ImageGenerationLimits(
+            max_request_bytes=24576,
+            max_response_bytes=16777216,
+            output_reservation_tokens=8192,
+            timeout_seconds=180,
+        )
+    )
+
+    # --- APIM control plane --------------------------------------------------------
+    # Disabled unless an operator explicitly provisions the isolated publisher Function
+    # and grants its managed identity narrowly scoped APIM rights. None of these settings
+    # is read on the inference path.
+    control_plane_enabled: bool = False
+    # Compatibility gates for the additive APIM-target topology. Both remain off until
+    # target-specific persistence, resolution, and real Self-hosted Gateway evidence exist.
+    apim_target_registry_enabled: bool = False
+    control_plane_parent_policy_path: Path = Path("policies/foundry-finops-policy.xml")
+    apim_legacy_target_compatibility_enabled: bool = False
+    self_hosted_gateway_enabled: bool = False
+    self_hosted_gateway_provisioning_enabled: bool = False
+    self_hosted_gateway_image: str = Field(
+        default=SELF_HOSTED_GATEWAY_IMAGE, pattern=SELF_HOSTED_GATEWAY_IMAGE_PATTERN,
+    )
+    self_hosted_gateway_trusted_endpoints: dict[UUID, HttpUrl] = Field(default_factory=dict)
+    multi_apim_target_rollout_enabled: bool = False
+    gateway_publication_worker_enabled: bool = False
+    gateway_release_worker_enabled: bool = False
+    gateway_application_provisioning_enabled: bool = False
+    gateway_application_key_management_enabled: bool = False
+    azure_subscription_id: str | None = None
+    apim_resource_group: str | None = None
+    apim_service_name: str | None = None
+    apim_gateway_profile_id: UUID | None = None
+    apim_principal_id: str | None = None
+    databricks_oauth_enabled: bool = False
+    apim_api_id: str = "finops-foundry-llm"
+    apim_chat_completions_operation_id: str = "chat-completions"
+    apim_responses_operation_id: str = "responses"
+    apim_responses_compact_operation_id: str = "responses-compact"
+    apim_messages_operation_id: str = "anthropic-messages"
+    apim_count_tokens_operation_id: str = "anthropic-count-tokens"
+    apim_models_operation_id: str = "anthropic-models"
+    apim_gateway_url: str | None = None
+    apim_probe_subscription_key: SecretStr | None = None
+    apim_probe_subscription_id: str = "finops-publisher-probe"
+    apim_regression_model_key: str | None = None
+    apim_usage_observer_url: str | None = None
+    apim_usage_observer_key_named_value: str | None = None
+    apim_usage_observers: dict[UUID, ApimUsageObserverConfig] = Field(default_factory=dict)
+    control_plane_lease_seconds: int = Field(default=180, ge=30, le=900)
+    # A normal publication advances through six leased steps. Thirty leaves propagation
+    # headroom while still bounding a pathological crash loop.
+    control_plane_max_attempts: int = Field(default=30, ge=6, le=60)
+    control_plane_probe_request_limits: dict[
+        UUID, Annotated[int, Field(ge=1, le=10_000, strict=True)]
+    ] = Field(default_factory=dict)
+    gateway_release_retention_count: int = Field(default=20, ge=2, le=1000)
+    gateway_release_retention_days: int = Field(default=180, ge=1, le=3650)
+    gateway_failed_release_retention_days: int = Field(default=30, ge=1, le=3650)
+    gateway_release_protected_labels: list[str] = Field(
+        default_factory=lambda: ["milestone", "rollback"]
+    )
+    gateway_application_default_monthly_token_limit: int = Field(
+        default=100_000, ge=1
+    )
+    gateway_application_default_tokens_per_minute: int = Field(
+        default=100_000, ge=1, le=MAX_TOKENS_PER_MINUTE,
+    )
+
+    @field_validator("gateway_application_default_tokens_per_minute", mode="before")
+    @classmethod
+    def validate_application_tpm_default(cls, value: object) -> object:
+        if type(value) is int or (
+            isinstance(value, str) and value.isascii() and value.isdecimal()
+        ):
+            return value
+        raise ValueError("Application TPM must be a positive integer")
+
+    apim_subscription_agent_map: dict[str, dict[str, str]] = Field(
+        default_factory=dict
+    )
+
+    # --- Sign-in -------------------------------------------------------------------
+    # The client this deployment uses for Microsoft sign-in. A public identifier, not a
+    # secret: it travels in every authorize URL. It is a default rather than a required
+    # setting so a local checkout works without a .env, and overridable because test and
+    # production may eventually not share a registration.
+    #
+    # There is no tenant id here, and that is not an omission. The app is registered
+    # multi-tenant and the frontend authenticates against `/organizations`, so tokens are
+    # issued by the *signer's* tenant rather than the one owning the registration --
+    # `EntraTokenVerifier` checks the issuer against each token's own `tid`. A constant
+    # here would have described only the registration's tenant and matched nobody else's.
+    entra_client_id: str = "ab438d9c-4827-4483-baad-cb44943cde95"
+    # Which mail domains may sign in with Microsoft. Empty means "any domain in the
+    # tenant", which is a much weaker rule than it looks -- the tenant can invite guests --
+    # so it is deliberately not the default.
+    entra_allowed_email_domains: list[str] = Field(
+        default_factory=lambda: ["microsoft.com", "j2l.ai"]
+    )
+    # Application sessions are role-bound because an Owner can change budgets, model
+    # access and gateway credentials while a Member is primarily a reader/caller.
+    member_session_ttl_hours: int = Field(default=24, ge=1, le=168)
+    owner_session_ttl_hours: int = Field(default=12, ge=1, le=24)
+    # `Secure` is dropped only when running without TLS, which locally is the difference
+    # between a working cookie and a silently rejected one. It follows `production` rather
+    # than being its own switch so a production deployment cannot forget to set it.
+    session_cookie_name: str = "finops_session"
+
+    traffic_generation_budget_usd: float = Field(default=20.0, gt=0, le=20)
+    traffic_max_requests: int = Field(default=500, ge=1, le=5000)
+    traffic_max_output_tokens: int = Field(default=64, ge=1, le=512)
+    traffic_price_ceiling_per_million_usd: float = Field(default=100.0, gt=0)
+    migrations_dir: Path = Path("migrations")
+    web_dist_dir: Path = Path("frontend/dist")
+
+    @model_validator(mode="after")
+    def require_usage_observer_for_control_plane(self) -> Settings:
+        observer = self._legacy_usage_observer()
+        if self.apim_gateway_profile_id is None and (
+            observer is not None
+            or self.apim_legacy_target_compatibility_enabled
+            or (self.control_plane_enabled and not self.apim_target_registry_enabled)
+        ) and (not self.apim_target_registry_enabled or self.legacy_apim_identity is None):
+            raise ValueError(
+                "Legacy APIM configuration requires APIM_GATEWAY_PROFILE_ID or a complete "
+                "APIM resource identity with the target registry enabled"
+            )
+        if self.control_plane_enabled and observer is None and not self.apim_usage_observers:
+            raise ValueError("The enabled control plane requires an APIM usage observer")
+        return self
+
+    @property
+    def legacy_apim_identity(self) -> tuple[str, str, str, str] | None:
+        resource_group = (self.apim_resource_group or "").strip().casefold()
+        service_name = (self.apim_service_name or "").strip().casefold()
+        api_id = self.apim_api_id.strip().casefold()
+        if not resource_group or not service_name or not api_id:
+            return None
+        try:
+            subscription_id = str(UUID((self.azure_subscription_id or "").strip()))
+        except ValueError:
+            return None
+        return subscription_id, resource_group, service_name, api_id
+
+    def _legacy_usage_observer(self) -> ApimUsageObserverConfig | None:
+        observer_url = (self.apim_usage_observer_url or "").strip()
+        observer_key = (self.apim_usage_observer_key_named_value or "").strip()
+        if bool(observer_url) != bool(observer_key):
+            raise ValueError(
+                "APIM usage observer URL and key Named Value must be configured together"
+            )
+        if not observer_url:
+            return None
+        return ApimUsageObserverConfig.model_validate({
+            "url": observer_url, "key_named_value": observer_key,
+        })
+
+    @model_validator(mode="after")
+    def require_target_registry_for_extended_gateway_features(self) -> Settings:
+        if self.self_hosted_gateway_provisioning_enabled and not self.self_hosted_gateway_enabled:
+            raise ValueError("Gateway creation requires Self-hosted Gateway support")
+        if not self.apim_target_registry_enabled and (
+            self.self_hosted_gateway_enabled or self.multi_apim_target_rollout_enabled
+            or self.self_hosted_gateway_trusted_endpoints or self.apim_usage_observers
+        ):
+            raise ValueError(
+                "Self-hosted Gateway, multi-target rollout and Observer bindings "
+                "require the APIM target registry"
+            )
+        for endpoint in self.self_hosted_gateway_trusted_endpoints.values():
+            if (
+                endpoint.scheme != "https" or endpoint.username is not None
+                or endpoint.password is not None or endpoint.query is not None
+                or endpoint.fragment is not None
+            ):
+                raise ValueError(
+                    "Trusted Gateway endpoints must be HTTPS URLs "
+                    "without credentials, query, or fragment"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def require_budget_execution_dependencies(self) -> Settings:
+        selected = set(self.budget_execution_target_ids)
+        if not self.budget_delegation_targets.keys() <= selected:
+            raise ValueError("Delegation targets must be explicitly enabled execution targets")
+        if not self.budget_delegation_trust.keys() <= selected:
+            raise ValueError("Delegation trust must be bound to enabled execution targets")
+        if self.budget_execution_target_ids and not self.budget_execution_enabled:
+            raise ValueError("Budget execution targets require the execution reader gate")
+        if self.budget_request_policies and not self.budget_execution_enabled:
+            raise ValueError("Budget request policies require the execution reader gate")
+        if self.budget_model_request_policies and not self.budget_execution_enabled:
+            raise ValueError("Model request policies require the execution reader gate")
+        if self.budget_approved_model_contracts and not self.budget_execution_enabled:
+            raise ValueError("Approved model contracts require the execution reader gate")
+        if any(
+            model_id != approved.contract.model_id
+            for contracts in self.budget_approved_model_contracts.values()
+            for model_id, approved in contracts.items()
+        ):
+            raise ValueError("Approved model contract identity does not match its key")
+        if (self.budget_execution_target_ids and self.apim_legacy_target_compatibility_enabled
+            and self.apim_gateway_profile_id in self.budget_execution_target_ids):
+            raise ValueError("Budget execution requires a separately adopted schema-two target")
+        if (self.budget_settlement_enabled or self.budget_reservation_resolution_enabled) and (
+            not self.budget_execution_enabled or not self.ledger_table_endpoint
+            or self.data_backend != "postgresql"
+        ):
+            raise ValueError("Budget settlement requires enabled execution, PostgreSQL and Table")
+        return self
+
+    def session_ttl_hours_for(self, role: str) -> int:
+        return (
+            self.owner_session_ttl_hours
+            if role == "owner"
+            else self.member_session_ttl_hours
+        )
+
+    def usage_observer_for(self, gateway_profile_id: UUID) -> tuple[str | None, str | None]:
+        observer = self.apim_usage_observers.get(gateway_profile_id)
+        if observer is None and gateway_profile_id == self.apim_gateway_profile_id:
+            observer = self._legacy_usage_observer()
+        if observer is not None:
+            return str(observer.url).rstrip("/"), observer.key_named_value
+        return None, None
+
+    @property
+    def model_coefficients(self) -> dict[str, float]:
+        values = json.loads(self.model_coefficients_json)
+        if not isinstance(values, dict):
+            raise ValueError("MODEL_COEFFICIENTS_JSON must be an object")
+        return {str(key): float(value) for key, value in values.items()}
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
